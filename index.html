@@ -258,6 +258,13 @@
       #muteBtn { min-width: 78px; padding: 8px 10px; font-size: 13px; }
       .card { padding: 22px 16px 18px; }
     }
+
+    @media (pointer: coarse), (max-width: 820px) {
+      .stat, .card {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+    }
   </style>
 </head>
 <body class="boot-pending">
@@ -414,7 +421,7 @@
     let lastHudSecond = -1;
     let loopStarted = false;
     let audioCtx = null;
-    let pointer = { down: false, x: 0, y: 0, px: 0, py: 0 };
+    let pointer = { down: false, id: null, x: 0, y: 0, px: 0, py: 0 };
     const fruits = [];
     const halves = [];
     const particles = [];
@@ -437,6 +444,8 @@
     const MAX_SLICE_MARKS = 5;
     const TRAIL_MIN_DIST = 2.4;
     const TRAIL_MAX_POINTS = 28;
+    const SLICE_MARK_LIFE = 0.48;
+    const BOMB_HIT_PAD = 16;
     let bgCache = null;
     let bgCacheW = 0;
     let bgCacheH = 0;
@@ -444,6 +453,10 @@
     const fruitSprites = Object.create(null);
     let spriteScale = 0;
     let spriteDpr = 0;
+    let bombSprite = null;
+    let canvasRect = { left: 0, top: 0, width: 1, height: 1 };
+    let sawPointerEvents = false;
+    let mobileLike = false;
     const bladeLeft = [];
     const bladeRight = [];
     const bladeNormalsX = [];
@@ -665,10 +678,34 @@
     function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
     function fruitScale() { return Math.min(W, H) < 520 ? 0.84 : 1; }
 
+    function detectMobileLike() {
+      try {
+        if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return true;
+      } catch {}
+      return Math.min(window.innerWidth || 0, window.innerHeight || 0) <= 820;
+    }
+
+    function cacheCanvasRect() {
+      const rect = canvas.getBoundingClientRect();
+      canvasRect.left = rect.left;
+      canvasRect.top = rect.top;
+      canvasRect.width = rect.width || W || 1;
+      canvasRect.height = rect.height || H || 1;
+    }
+
     function resize() {
-      DPR = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
-      W = window.innerWidth;
-      H = window.innerHeight;
+      mobileLike = detectMobileLike();
+      const cap = mobileLike ? 1.5 : 2;
+      const nextDpr = Math.max(1, Math.min(window.devicePixelRatio || 1, cap));
+      const nextW = window.innerWidth;
+      const nextH = window.innerHeight;
+      if (W === nextW && H === nextH && DPR === nextDpr && canvas.width) {
+        cacheCanvasRect();
+        return;
+      }
+      DPR = nextDpr;
+      W = nextW;
+      H = nextH;
       canvas.width = Math.round(W * DPR);
       canvas.height = Math.round(H * DPR);
       canvas.style.width = W + "px";
@@ -676,12 +713,15 @@
       ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
       bgCache = null;
       spriteScale = 0;
+      bombSprite = null;
+      cacheCanvasRect();
       if (!motes.length) seedMotes();
     }
 
     function seedMotes() {
       motes.length = 0;
-      for (let i = 0; i < 36; i++) {
+      const count = mobileLike ? 18 : 36;
+      for (let i = 0; i < count; i++) {
         motes.push({
           x: Math.random() * Math.max(W, 1),
           y: Math.random() * Math.max(H, 1),
@@ -892,7 +932,8 @@
     }
 
     function spawnSparks(x, y) {
-      for (let i = 0; i < 2; i++) {
+      const n = mobileLike ? 1 : 2;
+      for (let i = 0; i < n; i++) {
         if (sparks.length >= MAX_SPARKS) sparkPool.push(sparks.shift());
         const s = sparkPool.pop() || {};
         s.x = x; s.y = y;
@@ -1007,12 +1048,22 @@
     function trySlice(x1, y1, x2, y2) {
       if (state.mode !== "playing") return;
       const angle = Math.atan2(y2 - y1, x2 - x1);
-      for (const fruit of fruits) {
-        if (fruit.sliced) continue;
-        if (distToSegment(fruit.x, fruit.y, x1, y1, x2, y2) <= fruit.r + 8) {
-          if (fruit.type.bomb) hitBomb(fruit);
+      for (let i = 0; i < fruits.length; i++) {
+        const fruit = fruits[i];
+        if (!fruit || fruit.sliced) continue;
+        const bomb = !!(fruit.type && fruit.type.bomb);
+        const pad = bomb ? BOMB_HIT_PAD : 8;
+        if (distToSegment(fruit.x, fruit.y, x1, y1, x2, y2) <= fruit.r + pad) {
+          if (bomb) hitBomb(fruit);
           else sliceFruit(fruit, angle);
         }
+      }
+    }
+
+    function sweepActiveBlade() {
+      if (!pointer.down || trail.length < 2 || state.mode !== "playing") return;
+      for (let i = 1; i < trail.length; i++) {
+        trySlice(trail[i - 1].x, trail[i - 1].y, trail[i].x, trail[i].y);
       }
     }
 
@@ -1032,6 +1083,7 @@
       trail.length = 0;
       sliceMarks.length = 0;
       pointer.down = false;
+      pointer.id = null;
       state.mode = "menu";
       state.score = 0;
       state.combo = 1;
@@ -1058,6 +1110,8 @@
       recycleList(popups, popupPool);
       trail.length = 0;
       sliceMarks.length = 0;
+      pointer.down = false;
+      pointer.id = null;
       state.mode = "playing";
       state.score = 0;
       state.combo = 1;
@@ -1092,50 +1146,117 @@
     }
 
     function pointerPos(e) {
-      const rect = canvas.getBoundingClientRect();
-      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      const src = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+      const sx = canvasRect.width ? W / canvasRect.width : 1;
+      const sy = canvasRect.height ? H / canvasRect.height : 1;
+      return {
+        x: (src.clientX - canvasRect.left) * sx,
+        y: (src.clientY - canvasRect.top) * sy
+      };
     }
 
-    function onPointerDown(e) {
-      unlockAudio();
-      if (e.target.closest("button")) return;
-      canvas.setPointerCapture?.(e.pointerId);
-      const p = pointerPos(e);
+    function addTrailPoint(x, y) {
+      const last = trail[trail.length - 1];
+      if (!last || Math.hypot(x - last.x, y - last.y) > TRAIL_MIN_DIST) {
+        trail.push({ x: x, y: y, t: performance.now() });
+      }
+      if (trail.length > TRAIL_MAX_POINTS) trail.shift();
+    }
+
+    function beginStroke(x, y, id) {
+      if (pointer.down) endStroke();
+      cacheCanvasRect();
       pointer.down = true;
-      pointer.x = pointer.px = p.x;
-      pointer.y = pointer.py = p.y;
+      pointer.id = id;
+      pointer.x = pointer.px = x;
+      pointer.y = pointer.py = y;
       trail.length = 0;
-      trail.push({ x: p.x, y: p.y, t: performance.now() });
+      trail.push({ x: x, y: y, t: performance.now() });
       playWhoosh();
     }
 
-    function onPointerMove(e) {
+    function moveStroke(x, y) {
       if (!pointer.down) return;
-      const p = pointerPos(e);
       pointer.px = pointer.x;
       pointer.py = pointer.y;
-      pointer.x = p.x;
-      pointer.y = p.y;
-      const last = trail[trail.length - 1];
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) > TRAIL_MIN_DIST) {
-        trail.push({ x: p.x, y: p.y, t: performance.now() });
-      }
-      if (trail.length > TRAIL_MAX_POINTS) trail.shift();
-      spawnSparks(p.x, p.y);
+      pointer.x = x;
+      pointer.y = y;
+      addTrailPoint(x, y);
+      spawnSparks(x, y);
       trySlice(pointer.px, pointer.py, pointer.x, pointer.y);
+      sweepActiveBlade();
     }
 
-    function onPointerUp() {
+    function endStroke() {
       if (pointer.down && trail.length > 1) {
         if (sliceMarks.length >= MAX_SLICE_MARKS) sliceMarks.shift();
         sliceMarks.push({
           points: trail.map((pt) => ({ x: pt.x, y: pt.y })),
-          life: 0.78,
-          max: 0.78
+          born: performance.now(),
+          life: SLICE_MARK_LIFE,
+          max: SLICE_MARK_LIFE
         });
       }
       pointer.down = false;
+      pointer.id = null;
       trail.length = 0;
+    }
+
+    function onPointerDown(e) {
+      sawPointerEvents = true;
+      unlockAudio();
+      if (e.target && e.target.closest && e.target.closest("button")) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      try { canvas.setPointerCapture?.(e.pointerId); } catch {}
+      cacheCanvasRect();
+      const p = pointerPos(e);
+      beginStroke(p.x, p.y, e.pointerId);
+      if (e.cancelable) e.preventDefault();
+    }
+
+    function onPointerMove(e) {
+      if (!pointer.down) return;
+      if (pointer.id != null && e.pointerId !== pointer.id) return;
+      if (e.pointerType === "mouse" && e.buttons === 0) {
+        endStroke();
+        return;
+      }
+      const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+      const list = coalesced && coalesced.length ? coalesced : [e];
+      for (let i = 0; i < list.length; i++) {
+        const p = pointerPos(list[i]);
+        moveStroke(p.x, p.y);
+      }
+    }
+
+    function onPointerUp(e) {
+      if (e && pointer.id != null && e.pointerId != null && e.pointerId !== pointer.id) return;
+      endStroke();
+    }
+
+    function onTouchStart(e) {
+      if (sawPointerEvents) return;
+      unlockAudio();
+      if (e.target && e.target.closest && e.target.closest("button")) return;
+      const touch = e.changedTouches && e.changedTouches[0];
+      if (!touch) return;
+      cacheCanvasRect();
+      const p = pointerPos(touch);
+      beginStroke(p.x, p.y, touch.identifier);
+      if (e.cancelable) e.preventDefault();
+    }
+
+    function onTouchMove(e) {
+      if (sawPointerEvents || !pointer.down) return;
+      const touch = e.changedTouches && e.changedTouches[0];
+      if (!touch) return;
+      const p = pointerPos(touch);
+      moveStroke(p.x, p.y);
+      if (e.cancelable) e.preventDefault();
+    }
+
+    function onTouchEnd() {
+      if (pointer.down) endStroke();
     }
 
     function rebuildBackground() {
@@ -1213,6 +1334,50 @@
         ctx = mainCtx;
         fruitSprites[type.id] = { canvas: c, size };
       }
+      rebuildBombSprite();
+    }
+
+    function rebuildBombSprite() {
+      const scale = fruitScale();
+      const r = BOMB.r * scale;
+      const pad = Math.ceil(r * 1.25 + 8);
+      const size = Math.ceil((r + pad) * 2);
+      const c = document.createElement("canvas");
+      c.width = Math.round(size * DPR);
+      c.height = Math.round(size * DPR);
+      const g = c.getContext("2d");
+      g.setTransform(DPR, 0, 0, DPR, 0, 0);
+      g.translate(size / 2, size / 2);
+
+      const halo = g.createRadialGradient(0, 0, r * 0.4, 0, 0, r * 2.1);
+      halo.addColorStop(0, "rgba(255, 40, 40, 0.28)");
+      halo.addColorStop(1, "rgba(255, 40, 40, 0)");
+      g.fillStyle = halo;
+      g.beginPath();
+      g.arc(0, 0, r * 2.1, 0, Math.PI * 2);
+      g.fill();
+
+      const body = g.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r);
+      body.addColorStop(0, "#6b7280");
+      body.addColorStop(0.35, "#1f2937");
+      body.addColorStop(1, "#030712");
+      g.fillStyle = body;
+      g.beginPath();
+      g.arc(0, 0, r, 0, Math.PI * 2);
+      g.fill();
+      g.strokeStyle = "rgba(255,80,80,0.55)";
+      g.lineWidth = 2;
+      g.stroke();
+
+      g.fillStyle = "#111827";
+      g.fillRect(-5, -r - 8, 10, 10);
+      g.strokeStyle = "#d6b36a";
+      g.lineWidth = 2.4;
+      g.beginPath();
+      g.moveTo(0, -r - 8);
+      g.quadraticCurveTo(10, -r - 22, 4, -r - 30);
+      g.stroke();
+      bombSprite = { canvas: c, size: size, r: r };
     }
 
     function drawSplatters() {
@@ -1370,40 +1535,17 @@
     }
 
     function drawBomb(bomb, t) {
+      if (!bombSprite || spriteScale !== fruitScale() || spriteDpr !== DPR) {
+        rebuildFruitSprites();
+      }
       const r = bomb.r;
       ctx.save();
       ctx.translate(bomb.x, bomb.y);
       ctx.rotate(bomb.rot);
-
-      const pulse = 0.55 + Math.sin(t * 8 + bomb.fuse) * 0.25;
-      const halo = ctx.createRadialGradient(0, 0, r * 0.4, 0, 0, r * 2.1);
-      halo.addColorStop(0, "rgba(255, 40, 40," + (0.18 + pulse * 0.18) + ")");
-      halo.addColorStop(1, "rgba(255, 40, 40, 0)");
-      ctx.fillStyle = halo;
-      ctx.beginPath();
-      ctx.arc(0, 0, r * 2.1, 0, Math.PI * 2);
-      ctx.fill();
-
-      const body = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r);
-      body.addColorStop(0, "#6b7280");
-      body.addColorStop(0.35, "#1f2937");
-      body.addColorStop(1, "#030712");
-      ctx.fillStyle = body;
-      ctx.beginPath();
-      ctx.arc(0, 0, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,80,80,0.55)";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      ctx.fillStyle = "#111827";
-      ctx.fillRect(-5, -r - 8, 10, 10);
-      ctx.strokeStyle = "#d6b36a";
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.moveTo(0, -r - 8);
-      ctx.quadraticCurveTo(10, -r - 22, 4, -r - 30);
-      ctx.stroke();
+      if (bombSprite) {
+        const half = bombSprite.size / 2;
+        ctx.drawImage(bombSprite.canvas, -half, -half, bombSprite.size, bombSprite.size);
+      }
 
       const sparkX = 4 + Math.sin(t * 20) * 2;
       const sparkY = -r - 30;
@@ -1411,10 +1553,9 @@
       ctx.beginPath();
       ctx.arc(sparkX, sparkY, 3.2 + Math.sin(t * 30), 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = "#ff9f1a";
+      ctx.fillStyle = "rgba(255,159,26,0.35)";
       ctx.beginPath();
       ctx.arc(sparkX, sparkY, 6.5, 0, Math.PI * 2);
-      ctx.globalAlpha = 0.35;
       ctx.fill();
       ctx.restore();
     }
@@ -1754,6 +1895,14 @@
       }
     }
 
+    function ageSliceMarks(now) {
+      for (let i = sliceMarks.length - 1; i >= 0; i--) {
+        const mark = sliceMarks[i];
+        mark.life = mark.max - (now - mark.born) / 1000;
+        if (mark.life <= 0) sliceMarks.splice(i, 1);
+      }
+    }
+
     function drawTrail() {
       for (const mark of sliceMarks) {
         drawBladeStroke(mark.points, clamp(mark.life / mark.max, 0, 1), mark.life > mark.max * 0.45);
@@ -1779,6 +1928,7 @@
     }
 
     function update(dt, t) {
+      ageSliceMarks(performance.now());
       if (platformPaused || adOpen || pageHidden) return;
       const cfg = DIFFICULTY[state.difficulty];
       const g = H * 1.55 * cfg.gravity;
@@ -1830,6 +1980,7 @@
           fruits.pop();
         }
       }
+      sweepActiveBlade();
 
       for (let i = halves.length - 1; i >= 0; i--) {
         const h = halves[i];
@@ -1891,17 +2042,15 @@
         }
       }
 
-      for (let i = sliceMarks.length - 1; i >= 0; i--) {
-        sliceMarks[i].life -= dt;
-        if (sliceMarks[i].life <= 0) sliceMarks.splice(i, 1);
-      }
-
       state.shake = Math.max(0, state.shake - dt * 28);
       state.flash = Math.max(0, state.flash - dt * 1.6);
     }
 
     function render(t) {
+      ageSliceMarks(performance.now());
       ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, W, H);
       ctx.fillStyle = "#0c0705";
       ctx.fillRect(0, 0, W, H);
       ctx.save();
@@ -1988,14 +2137,23 @@
 
     document.addEventListener("visibilitychange", () => {
       pageHidden = document.hidden;
+      if (pageHidden) endStroke();
       applyAudioSuspend();
     });
 
-    canvas.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerdown", onPointerDown, { passive: false });
+    window.addEventListener("pointermove", onPointerMove, { passive: false });
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
+    canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("lostpointercapture", onPointerUp);
+    canvas.addEventListener("touchstart", onTouchStart, { passive: false });
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("touchend", onTouchEnd);
+    window.addEventListener("touchcancel", onTouchEnd);
+    window.addEventListener("blur", endStroke);
     window.addEventListener("resize", resize);
+    if (window.visualViewport) window.visualViewport.addEventListener("resize", resize);
     window.addEventListener("pageshow", (event) => {
       if (event.persisted && state.mode !== "playing") showStartScreen();
     });
