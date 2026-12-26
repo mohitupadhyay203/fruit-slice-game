@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script src="https://bridge.playgama.com/v2/stable/playgama-bridge.js"></script>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#140c08">
@@ -32,6 +33,8 @@
       -webkit-user-select: none;
       -webkit-tap-highlight-color: transparent;
     }
+
+    body.boot-pending #stage { visibility: hidden; }
 
     #stage {
       position: relative;
@@ -256,7 +259,7 @@
     }
   </style>
 </head>
-<body>
+<body class="boot-pending">
   <div id="stage">
     <canvas id="game" aria-label="Fruit Slice game canvas"></canvas>
 
@@ -331,10 +334,11 @@
     const finalDiff = document.getElementById("finalDiff");
     const overReason = document.getElementById("overReason");
 
-    const BEST_KEY = "fruitSliceBest";
-    const MUTE_KEY = "fruitSliceMuted";
-    const DIFF_KEY = "fruitSliceDifficulty";
+    const BEST_KEY = "fruit_slice_best_score";
+    const MUTE_KEY = "fruit_slice_muted";
+    const DIFF_KEY = "fruit_slice_difficulty";
     const ROUND_TIME = 180;
+    const BRIDGE_INIT_TIMEOUT_MS = 8000;
 
     const DIFFICULTY = {
       easy: {
@@ -388,14 +392,14 @@
 
     const state = {
       mode: "menu",
-      difficulty: loadDifficulty(),
+      difficulty: "medium",
       score: 0,
-      best: loadBest(),
+      best: 0,
       combo: 1,
       lastHit: 0,
       lives: 3,
       timeLeft: ROUND_TIME,
-      muted: loadMuted(),
+      muted: false,
       shake: 0,
       flash: 0,
       flashColor: "255,255,255",
@@ -418,28 +422,212 @@
     const sliceMarks = [];
     const motes = [];
 
-    function loadBest() {
-      try { return Number(localStorage.getItem(BEST_KEY) || 0) || 0; }
-      catch { return 0; }
+    let bridgeReady = false;
+    let gameReadySent = false;
+    let platformLanguage = "en";
+    let platformPaused = false;
+    let platformAudioEnabled = true;
+    let adOpen = false;
+    let pageHidden = false;
+    let bootFinished = false;
+
+    function getBridge() {
+      try { return window.bridge || null; }
+      catch { return null; }
     }
+
+    function unwrapStorageValue(raw, key) {
+      if (raw == null) return null;
+      if (Array.isArray(raw)) {
+        if (!raw.length) return null;
+        if (raw.length === 1) return unwrapStorageValue(raw[0], key);
+        const keyed = raw.find((item) => item && typeof item === "object" && (item.key === key || item.id === key));
+        if (keyed) return unwrapStorageValue(keyed.value ?? keyed.data ?? keyed[key], key);
+        return unwrapStorageValue(raw[0], key);
+      }
+      if (typeof raw === "object") {
+        if (Object.prototype.hasOwnProperty.call(raw, key)) return unwrapStorageValue(raw[key], key);
+        if (Object.prototype.hasOwnProperty.call(raw, "value")) return unwrapStorageValue(raw.value, key);
+        if (Object.prototype.hasOwnProperty.call(raw, "data")) return unwrapStorageValue(raw.data, key);
+      }
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+          try { return unwrapStorageValue(JSON.parse(trimmed), key); }
+          catch { return raw; }
+        }
+      }
+      return raw;
+    }
+
+    function parseStoredNumber(raw, key) {
+      const value = unwrapStorageValue(raw, key);
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    }
+
+    function parseStoredBool(raw, key) {
+      const value = unwrapStorageValue(raw, key);
+      return value === true || value === 1 || value === "1" || value === "true";
+    }
+
+    function parseStoredDifficulty(raw, key) {
+      const value = unwrapStorageValue(raw, key);
+      return DIFFICULTY[value] ? value : "medium";
+    }
+
+    async function storageGet(key) {
+      const bridge = getBridge();
+      if (!bridgeReady || !bridge?.storage?.get) return null;
+      try {
+        return await bridge.storage.get(key);
+      } catch {
+        return null;
+      }
+    }
+
+    async function storageSet(key, value) {
+      const bridge = getBridge();
+      if (!bridgeReady || !bridge?.storage?.set) return;
+      try {
+        await bridge.storage.set(key, value);
+      } catch {}
+    }
+
     function saveBest(v) {
-      try { localStorage.setItem(BEST_KEY, String(v)); } catch {}
-    }
-    function loadMuted() {
-      try { return localStorage.getItem(MUTE_KEY) === "1"; }
-      catch { return false; }
+      storageSet(BEST_KEY, v);
     }
     function saveMuted(v) {
-      try { localStorage.setItem(MUTE_KEY, v ? "1" : "0"); } catch {}
-    }
-    function loadDifficulty() {
-      try {
-        const v = localStorage.getItem(DIFF_KEY);
-        return DIFFICULTY[v] ? v : "medium";
-      } catch { return "medium"; }
+      storageSet(MUTE_KEY, v ? "1" : "0");
     }
     function saveDifficulty(v) {
-      try { localStorage.setItem(DIFF_KEY, v); } catch {}
+      storageSet(DIFF_KEY, v);
+    }
+
+    function reportLoadingProgress(percent) {
+      try { getBridge()?.setGameLoadingProgress?.(percent); }
+      catch {}
+    }
+
+    function isAudioSilenced() {
+      return state.muted || !platformAudioEnabled || platformPaused || adOpen || pageHidden;
+    }
+
+    function applyAudioSuspend() {
+      if (!audioCtx) return;
+      const silent = isAudioSilenced();
+      try {
+        if (silent && audioCtx.state === "running") audioCtx.suspend();
+        else if (!silent && audioCtx.state === "suspended") audioCtx.resume();
+      } catch {}
+    }
+
+    function setPlatformPaused(paused) {
+      platformPaused = !!paused;
+      applyAudioSuspend();
+    }
+
+    function setPlatformAudioEnabled(enabled) {
+      platformAudioEnabled = enabled !== false;
+      applyAudioSuspend();
+    }
+
+    function sendGameReadyOnce() {
+      if (gameReadySent) return;
+      gameReadySent = true;
+      try { getBridge()?.platform?.sendMessage?.("game_ready"); }
+      catch {}
+    }
+
+    function showGameOverInterstitial() {
+      try {
+        const result = getBridge()?.advertisement?.showInterstitial?.("game_over");
+        if (result && typeof result.then === "function") result.catch(() => {});
+      } catch {}
+    }
+
+    function withTimeout(promise, ms) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timeout")), ms);
+        Promise.resolve(promise).then(
+          (value) => { clearTimeout(timer); resolve(value); },
+          (error) => { clearTimeout(timer); reject(error); }
+        );
+      });
+    }
+
+    async function initializeBridge() {
+      const bridge = getBridge();
+      if (!bridge || typeof bridge.initialize !== "function") return false;
+      try {
+        await withTimeout(bridge.initialize(), BRIDGE_INIT_TIMEOUT_MS);
+        bridgeReady = true;
+        return true;
+      } catch {
+        bridgeReady = false;
+        return false;
+      }
+    }
+
+    function readPlatformLanguage() {
+      try {
+        const lang = getBridge()?.platform?.language;
+        if (typeof lang === "string" && lang) platformLanguage = lang;
+      } catch {}
+      try { document.documentElement.lang = "en"; }
+      catch {}
+    }
+
+    function bindBridgeLifecycle() {
+      const bridge = getBridge();
+      if (!bridgeReady || !bridge) return;
+
+      try {
+        if (typeof bridge.platform?.isAudioEnabled === "boolean") {
+          setPlatformAudioEnabled(bridge.platform.isAudioEnabled);
+        }
+        if (typeof bridge.platform?.isPaused === "boolean") {
+          setPlatformPaused(bridge.platform.isPaused);
+        }
+      } catch {}
+
+      const onVisibility = (stateOrPaused) => {
+        if (typeof stateOrPaused === "boolean") {
+          setPlatformPaused(stateOrPaused);
+          return;
+        }
+        const value = String(stateOrPaused || "").toLowerCase();
+        const hidden = value === "hidden" || value === "paused" || value === "closed";
+        pageHidden = hidden;
+        setPlatformPaused(hidden);
+      };
+
+      try { bridge.game?.on?.("visibility_state_changed", onVisibility); } catch {}
+      try { bridge.platform?.on?.("pause_state_changed", (isPaused) => setPlatformPaused(!!isPaused)); } catch {}
+      try { bridge.platform?.on?.("audio_state_changed", (isEnabled) => setPlatformAudioEnabled(isEnabled !== false)); } catch {}
+      try {
+        bridge.advertisement?.on?.("interstitial_state_changed", (adState) => {
+          const value = String(adState || "").toLowerCase();
+          adOpen = value === "opened";
+          if (value === "closed" || value === "failed") adOpen = false;
+          applyAudioSuspend();
+        });
+      } catch {}
+    }
+
+    async function loadSavedProgress() {
+      try {
+        const [bestRaw, muteRaw, diffRaw] = await withTimeout(Promise.all([
+          storageGet(BEST_KEY),
+          storageGet(MUTE_KEY),
+          storageGet(DIFF_KEY)
+        ]), BRIDGE_INIT_TIMEOUT_MS);
+        state.best = parseStoredNumber(bestRaw, BEST_KEY);
+        state.muted = parseStoredBool(muteRaw, MUTE_KEY);
+        state.difficulty = parseStoredDifficulty(diffRaw, DIFF_KEY);
+      } catch {
+        state.best = state.best || 0;
+      }
     }
 
     function rand(a, b) { return a + Math.random() * (b - a); }
@@ -476,7 +664,7 @@
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
       if (!audioCtx) audioCtx = new AC();
-      if (audioCtx.state === "suspended") audioCtx.resume();
+      if (!isAudioSilenced() && audioCtx.state === "suspended") audioCtx.resume();
     }
 
     function envGain(duration, peak) {
@@ -498,7 +686,7 @@
     }
 
     function playWhoosh() {
-      if (state.muted || !audioCtx) return;
+      if (isAudioSilenced() || !audioCtx) return;
       const src = audioCtx.createBufferSource();
       src.buffer = noiseBuffer(0.16);
       const filter = audioCtx.createBiquadFilter();
@@ -511,7 +699,7 @@
     }
 
     function playPop() {
-      if (state.muted || !audioCtx) return;
+      if (isAudioSilenced() || !audioCtx) return;
       const osc = audioCtx.createOscillator();
       osc.type = "triangle";
       osc.frequency.setValueAtTime(420, audioCtx.currentTime);
@@ -531,7 +719,7 @@
     }
 
     function playCombo(level) {
-      if (state.muted || !audioCtx) return;
+      if (isAudioSilenced() || !audioCtx) return;
       const notes = [523, 659, 784, 988];
       const freq = notes[Math.min(level, notes.length) - 1] || 988;
       const osc = audioCtx.createOscillator();
@@ -543,7 +731,7 @@
     }
 
     function playBoom() {
-      if (state.muted || !audioCtx) return;
+      if (isAudioSilenced() || !audioCtx) return;
       const osc = audioCtx.createOscillator();
       osc.type = "sawtooth";
       osc.frequency.setValueAtTime(140, audioCtx.currentTime);
@@ -568,10 +756,10 @@
       muteBtn.setAttribute("aria-pressed", state.muted ? "true" : "false");
     }
 
-    function setDifficulty(diff) {
+    function setDifficulty(diff, persist) {
       if (!DIFFICULTY[diff]) return;
       state.difficulty = diff;
-      saveDifficulty(diff);
+      if (persist !== false) saveDifficulty(diff);
       document.querySelectorAll(".diff-btn").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.diff === diff);
       });
@@ -1455,6 +1643,7 @@
     }
 
     function update(dt, t) {
+      if (platformPaused || adOpen || pageHidden) return;
       const cfg = DIFFICULTY[state.difficulty];
       const g = H * 1.55 * cfg.gravity;
 
@@ -1606,7 +1795,16 @@
     });
 
     startBtn.addEventListener("click", (e) => { e.stopPropagation(); startGame(); });
-    againBtn.addEventListener("click", (e) => { e.stopPropagation(); startGame(); });
+    againBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      showGameOverInterstitial();
+      startGame();
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      pageHidden = document.hidden;
+      applyAudioSuspend();
+    });
 
     canvas.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove);
@@ -1624,6 +1822,7 @@
         lives: state.lives,
         timeLeft: state.timeLeft,
         muted: state.muted,
+        language: platformLanguage,
         fruitCount: fruits.length,
         bombCount: fruits.filter((f) => f.type.bomb).length,
         halfCount: halves.length,
@@ -1636,11 +1835,41 @@
       fruits: () => fruits.map((f) => ({ x: f.x, y: f.y, r: f.r, bomb: !!f.type.bomb, id: f.type.id }))
     };
 
-    setDifficulty(state.difficulty);
-    updateMuteButton();
-    updateHud();
-    resize();
-    requestAnimationFrame(loop);
+    async function bootGame() {
+      await initializeBridge();
+      reportLoadingProgress(0);
+      readPlatformLanguage();
+      bindBridgeLifecycle();
+      reportLoadingProgress(35);
+      await loadSavedProgress();
+      reportLoadingProgress(80);
+      setDifficulty(state.difficulty, false);
+      updateMuteButton();
+      updateHud();
+      resize();
+      document.body.classList.remove("boot-pending");
+      reportLoadingProgress(100);
+      bootFinished = true;
+      requestAnimationFrame((ts) => {
+        loop(ts);
+        requestAnimationFrame(() => sendGameReadyOnce());
+      });
+    }
+
+    bootGame().catch(() => {
+      document.body.classList.remove("boot-pending");
+      setDifficulty(state.difficulty, false);
+      updateMuteButton();
+      updateHud();
+      resize();
+      if (!bootFinished) {
+        bootFinished = true;
+        requestAnimationFrame((ts) => {
+          loop(ts);
+          requestAnimationFrame(() => sendGameReadyOnce());
+        });
+      }
+    });
   })();
   </script>
 </body>
