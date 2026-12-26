@@ -152,7 +152,8 @@
         rgba(8, 4, 3, 0.58);
     }
 
-    .overlay.hidden { display: none; }
+    .overlay.hidden,
+    .overlay[hidden] { display: none !important; }
 
     .card {
       width: min(440px, 100%);
@@ -279,7 +280,7 @@
       <button id="muteBtn" type="button" aria-pressed="false">Sound On</button>
     </div>
 
-    <div id="menu" class="overlay">
+    <div id="menu" class="overlay" aria-hidden="false">
       <div class="card">
         <div class="eyebrow">Arcade Dojo</div>
         <h1>Fruit Slice</h1>
@@ -295,7 +296,7 @@
       </div>
     </div>
 
-    <div id="gameover" class="overlay hidden">
+    <div id="gameover" class="overlay hidden" hidden aria-hidden="true">
       <div class="card">
         <div class="eyebrow" id="overReason">Game Over</div>
         <h2>Game Over</h2>
@@ -317,7 +318,7 @@
   <script>
   (() => {
     const canvas = document.getElementById("game");
-    const ctx = canvas.getContext("2d");
+    let ctx = canvas.getContext("2d", { alpha: false });
     const scoreVal = document.getElementById("scoreVal");
     const bestVal = document.getElementById("bestVal");
     const comboVal = document.getElementById("comboVal");
@@ -410,6 +411,8 @@
 
     let W = 0, H = 0, DPR = 1;
     let lastTs = 0;
+    let lastHudSecond = -1;
+    let loopStarted = false;
     let audioCtx = null;
     let pointer = { down: false, x: 0, y: 0, px: 0, py: 0 };
     const fruits = [];
@@ -421,6 +424,30 @@
     const trail = [];
     const sliceMarks = [];
     const motes = [];
+    const fruitPool = [];
+    const halfPool = [];
+    const particlePool = [];
+    const sparkPool = [];
+    const splatterPool = [];
+    const popupPool = [];
+    const MAX_PARTICLES = 96;
+    const MAX_SPARKS = 36;
+    const MAX_SPLATTERS = 16;
+    const MAX_POPUPS = 10;
+    const MAX_SLICE_MARKS = 5;
+    const TRAIL_MIN_DIST = 2.4;
+    const TRAIL_MAX_POINTS = 28;
+    let bgCache = null;
+    let bgCacheW = 0;
+    let bgCacheH = 0;
+    let bgCacheDpr = 0;
+    const fruitSprites = Object.create(null);
+    let spriteScale = 0;
+    let spriteDpr = 0;
+    const bladeLeft = [];
+    const bladeRight = [];
+    const bladeNormalsX = [];
+    const bladeNormalsY = [];
 
     let bridgeReady = false;
     let gameReadySent = false;
@@ -505,6 +532,7 @@
     }
 
     function reportLoadingProgress(percent) {
+      if (!bridgeReady) return;
       try { getBridge()?.setGameLoadingProgress?.(percent); }
       catch {}
     }
@@ -534,8 +562,10 @@
 
     function sendGameReadyOnce() {
       if (gameReadySent) return;
+      const bridge = getBridge();
+      if (bridge && !bridgeReady) return;
       gameReadySent = true;
-      try { getBridge()?.platform?.sendMessage?.("game_ready"); }
+      try { bridge?.platform?.sendMessage?.("game_ready"); }
       catch {}
     }
 
@@ -636,7 +666,7 @@
     function fruitScale() { return Math.min(W, H) < 520 ? 0.84 : 1; }
 
     function resize() {
-      DPR = Math.max(1, Math.min(window.devicePixelRatio || 1, 2.5));
+      DPR = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
       W = window.innerWidth;
       H = window.innerHeight;
       canvas.width = Math.round(W * DPR);
@@ -644,6 +674,8 @@
       canvas.style.width = W + "px";
       canvas.style.height = H + "px";
       ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      bgCache = null;
+      spriteScale = 0;
       if (!motes.length) seedMotes();
     }
 
@@ -769,83 +801,106 @@
       scoreVal.textContent = String(state.score);
       bestVal.textContent = String(state.best);
       comboVal.textContent = "x" + state.combo;
-      timeVal.textContent = String(Math.max(0, Math.ceil(state.timeLeft)));
+      const seconds = Math.max(0, Math.ceil(state.timeLeft));
+      timeVal.textContent = String(seconds);
+      lastHudSecond = seconds;
       menuBest.textContent = String(state.best);
-      [...livesVal.children].forEach((heart, i) => {
-        heart.classList.toggle("lost", i >= state.lives);
-      });
+      const hearts = livesVal.children;
+      for (let i = 0; i < hearts.length; i++) {
+        hearts[i].classList.toggle("lost", i >= state.lives);
+      }
+    }
+
+    function recycleList(list, pool) {
+      while (list.length) pool.push(list.pop());
+    }
+
+    function takeParticle() {
+      if (particles.length >= MAX_PARTICLES) {
+        const oldest = particles.shift();
+        particlePool.push(oldest);
+      }
+      return particlePool.pop() || {};
     }
 
     function addPopup(x, y, text, color) {
-      popups.push({ x, y, text, color, life: 0.9, vy: -46 });
+      if (popups.length >= MAX_POPUPS) popupPool.push(popups.shift());
+      const p = popupPool.pop() || {};
+      p.x = x; p.y = y; p.text = text; p.color = color; p.life = 0.9; p.vy = -46;
+      popups.push(p);
     }
 
     function burstJuice(x, y, color, count, power) {
-      for (let i = 0; i < count; i++) {
+      const n = Math.min(count, 22);
+      for (let i = 0; i < n; i++) {
         const a = rand(0, Math.PI * 2);
         const sp = rand(power * 0.35, power);
-        particles.push({
-          x, y,
-          vx: Math.cos(a) * sp,
-          vy: Math.sin(a) * sp - rand(20, 80),
-          r: rand(2.2, 6.5),
-          life: rand(0.45, 0.9),
-          max: 0.9,
-          color,
-          gravity: 780
-        });
+        const p = takeParticle();
+        p.x = x; p.y = y;
+        p.vx = Math.cos(a) * sp;
+        p.vy = Math.sin(a) * sp - rand(20, 80);
+        p.r = rand(2.2, 6.5);
+        p.life = rand(0.45, 0.9);
+        p.max = 0.9;
+        p.color = color;
+        p.gravity = 780;
+        particles.push(p);
       }
-      splatters.push({
-        x, y,
-        r: rand(18, 42),
-        color,
-        life: 4.8,
-        blobs: Array.from({ length: 7 }, () => ({
-          dx: rand(-22, 22),
-          dy: rand(-18, 18),
-          r: rand(6, 16)
-        }))
-      });
+      if (splatters.length >= MAX_SPLATTERS) splatterPool.push(splatters.shift());
+      const s = splatterPool.pop() || { blobs: [{}, {}, {}, {}, {}, {}, {}] };
+      s.x = x; s.y = y;
+      s.r = rand(18, 42);
+      s.color = color;
+      s.life = 4.8;
+      if (!s.blobs || s.blobs.length !== 7) s.blobs = [{}, {}, {}, {}, {}, {}, {}];
+      for (let i = 0; i < 7; i++) {
+        const b = s.blobs[i];
+        b.dx = rand(-22, 22);
+        b.dy = rand(-18, 18);
+        b.r = rand(6, 16);
+      }
+      splatters.push(s);
     }
 
     function burstFire(x, y) {
-      for (let i = 0; i < 46; i++) {
+      for (let i = 0; i < 28; i++) {
         const a = rand(0, Math.PI * 2);
         const sp = rand(80, 420);
-        particles.push({
-          x, y,
-          vx: Math.cos(a) * sp,
-          vy: Math.sin(a) * sp,
-          r: rand(3, 9),
-          life: rand(0.35, 0.85),
-          max: 0.85,
-          color: Math.random() > 0.45 ? "#ffb703" : (Math.random() > 0.5 ? "#ff4d00" : "#fff1c1"),
-          gravity: 240
-        });
+        const p = takeParticle();
+        p.x = x; p.y = y;
+        p.vx = Math.cos(a) * sp;
+        p.vy = Math.sin(a) * sp;
+        p.r = rand(3, 9);
+        p.life = rand(0.35, 0.85);
+        p.max = 0.85;
+        p.color = Math.random() > 0.45 ? "#ffb703" : (Math.random() > 0.5 ? "#ff4d00" : "#fff1c1");
+        p.gravity = 240;
+        particles.push(p);
       }
-      for (let i = 0; i < 18; i++) {
-        particles.push({
-          x, y,
-          vx: rand(-40, 40),
-          vy: rand(-90, -20),
-          r: rand(8, 16),
-          life: rand(0.6, 1.1),
-          max: 1.1,
-          color: "rgba(40,40,40,0.7)",
-          gravity: -30
-        });
+      for (let i = 0; i < 10; i++) {
+        const p = takeParticle();
+        p.x = x; p.y = y;
+        p.vx = rand(-40, 40);
+        p.vy = rand(-90, -20);
+        p.r = rand(8, 16);
+        p.life = rand(0.6, 1.1);
+        p.max = 1.1;
+        p.color = "rgba(40,40,40,0.7)";
+        p.gravity = -30;
+        particles.push(p);
       }
     }
 
     function spawnSparks(x, y) {
-      for (let i = 0; i < 3; i++) {
-        sparks.push({
-          x, y,
-          vx: rand(-80, 80),
-          vy: rand(-80, 80),
-          life: rand(0.12, 0.28),
-          r: rand(1.2, 2.6)
-        });
+      for (let i = 0; i < 2; i++) {
+        if (sparks.length >= MAX_SPARKS) sparkPool.push(sparks.shift());
+        const s = sparkPool.pop() || {};
+        s.x = x; s.y = y;
+        s.vx = rand(-80, 80);
+        s.vy = rand(-80, 80);
+        s.life = rand(0.12, 0.28);
+        s.r = rand(1.2, 2.6);
+        sparks.push(s);
       }
     }
 
@@ -872,14 +927,14 @@
       const tUp = Math.max(0.35, -vy / g);
       const targetX = rand(W * 0.18, W * 0.82);
       const vx = ((targetX - x) / (tUp * 1.55)) * cfg.speed;
-      fruits.push({
-        type,
-        x, y, vx, vy, r,
-        rot: rand(0, Math.PI * 2),
-        vr: rand(-3.2, 3.2),
-        sliced: false,
-        fuse: rand(0, Math.PI * 2)
-      });
+      const fruit = fruitPool.pop() || {};
+      fruit.type = type;
+      fruit.x = x; fruit.y = y; fruit.vx = vx; fruit.vy = vy; fruit.r = r;
+      fruit.rot = rand(0, Math.PI * 2);
+      fruit.vr = rand(-3.2, 3.2);
+      fruit.sliced = false;
+      fruit.fuse = rand(0, Math.PI * 2);
+      fruits.push(fruit);
     }
 
     function spawnWave() {
@@ -912,25 +967,25 @@
         playCombo(state.combo);
         if (state.combo >= 5) state.shake = Math.max(state.shake, 8 + state.combo);
       }
-      burstJuice(fruit.x, fruit.y, fruit.type.juice, 18 + state.combo * 2, 260);
+      burstJuice(fruit.x, fruit.y, fruit.type.juice, 14 + Math.min(state.combo, 4) * 2, 260);
       playPop();
       const nx = Math.cos(angle + Math.PI / 2);
       const ny = Math.sin(angle + Math.PI / 2);
       for (const side of [-1, 1]) {
-        halves.push({
-          type: fruit.type,
-          x: fruit.x + nx * side * fruit.r * 0.22,
-          y: fruit.y + ny * side * fruit.r * 0.22,
-          vx: fruit.vx + nx * side * rand(140, 230),
-          vy: fruit.vy + ny * side * rand(70, 150) - 50,
-          r: fruit.r,
-          rot: 0,
-          vr: side * rand(1.1, 2.3),
-          angle,
-          side,
-          life: 1.9,
-          scar: 0.85
-        });
+        const half = halfPool.pop() || {};
+        half.type = fruit.type;
+        half.x = fruit.x + nx * side * fruit.r * 0.22;
+        half.y = fruit.y + ny * side * fruit.r * 0.22;
+        half.vx = fruit.vx + nx * side * rand(140, 230);
+        half.vy = fruit.vy + ny * side * rand(70, 150) - 50;
+        half.r = fruit.r;
+        half.rot = 0;
+        half.vr = side * rand(1.1, 2.3);
+        half.angle = angle;
+        half.side = side;
+        half.life = 1.9;
+        half.scar = 0.85;
+        halves.push(half);
       }
       updateHud();
     }
@@ -961,14 +1016,46 @@
       }
     }
 
+    function setOverlayVisible(el, visible) {
+      el.classList.toggle("hidden", !visible);
+      el.hidden = !visible;
+      el.setAttribute("aria-hidden", visible ? "false" : "true");
+    }
+
+    function showStartScreen() {
+      recycleList(fruits, fruitPool);
+      recycleList(halves, halfPool);
+      recycleList(particles, particlePool);
+      recycleList(sparks, sparkPool);
+      recycleList(splatters, splatterPool);
+      recycleList(popups, popupPool);
+      trail.length = 0;
+      sliceMarks.length = 0;
+      pointer.down = false;
+      state.mode = "menu";
+      state.score = 0;
+      state.combo = 1;
+      state.lastHit = 0;
+      state.lives = 3;
+      state.timeLeft = ROUND_TIME;
+      state.shake = 0;
+      state.flash = 0;
+      state.spawnTimer = 0;
+      state.nextSpawn = 0.45;
+      state.timeAcc = 0;
+      setOverlayVisible(menu, true);
+      setOverlayVisible(gameover, false);
+      updateHud();
+    }
+
     function startGame() {
       unlockAudio();
-      fruits.length = 0;
-      halves.length = 0;
-      particles.length = 0;
-      sparks.length = 0;
-      splatters.length = 0;
-      popups.length = 0;
+      recycleList(fruits, fruitPool);
+      recycleList(halves, halfPool);
+      recycleList(particles, particlePool);
+      recycleList(sparks, sparkPool);
+      recycleList(splatters, splatterPool);
+      recycleList(popups, popupPool);
       trail.length = 0;
       sliceMarks.length = 0;
       state.mode = "playing";
@@ -982,8 +1069,8 @@
       state.spawnTimer = 0;
       state.nextSpawn = 0.45;
       state.timeAcc = 0;
-      menu.classList.add("hidden");
-      gameover.classList.add("hidden");
+      setOverlayVisible(menu, false);
+      setOverlayVisible(gameover, false);
       updateHud();
       spawnWave();
     }
@@ -999,7 +1086,8 @@
       finalScore.textContent = String(state.score);
       finalBest.textContent = String(state.best);
       finalDiff.textContent = DIFFICULTY[state.difficulty].label;
-      gameover.classList.remove("hidden");
+      setOverlayVisible(menu, false);
+      setOverlayVisible(gameover, true);
       updateHud();
     }
 
@@ -1029,16 +1117,17 @@
       pointer.x = p.x;
       pointer.y = p.y;
       const last = trail[trail.length - 1];
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 1.5) {
+      if (!last || Math.hypot(p.x - last.x, p.y - last.y) > TRAIL_MIN_DIST) {
         trail.push({ x: p.x, y: p.y, t: performance.now() });
       }
-      if (trail.length > 36) trail.shift();
+      if (trail.length > TRAIL_MAX_POINTS) trail.shift();
       spawnSparks(p.x, p.y);
       trySlice(pointer.px, pointer.py, pointer.x, pointer.y);
     }
 
     function onPointerUp() {
       if (pointer.down && trail.length > 1) {
+        if (sliceMarks.length >= MAX_SLICE_MARKS) sliceMarks.shift();
         sliceMarks.push({
           points: trail.map((pt) => ({ x: pt.x, y: pt.y })),
           life: 0.78,
@@ -1049,47 +1138,81 @@
       trail.length = 0;
     }
 
-    function drawBackground(t) {
-      const g = ctx.createLinearGradient(0, 0, 0, H);
+    function rebuildBackground() {
+      bgCache = document.createElement("canvas");
+      bgCache.width = canvas.width;
+      bgCache.height = canvas.height;
+      const b = bgCache.getContext("2d", { alpha: false });
+      b.setTransform(DPR, 0, 0, DPR, 0, 0);
+      const g = b.createLinearGradient(0, 0, 0, H);
       g.addColorStop(0, "#2a160e");
       g.addColorStop(0.45, "#1a0e0a");
       g.addColorStop(1, "#0c0705");
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, W, H);
+      b.fillStyle = g;
+      b.fillRect(0, 0, W, H);
 
-      const lantern = ctx.createRadialGradient(W * 0.5, H * 0.08, 20, W * 0.5, H * 0.18, Math.max(W, H) * 0.55);
+      const lantern = b.createRadialGradient(W * 0.5, H * 0.08, 20, W * 0.5, H * 0.18, Math.max(W, H) * 0.55);
       lantern.addColorStop(0, "rgba(255, 176, 84, 0.28)");
       lantern.addColorStop(0.45, "rgba(180, 80, 30, 0.08)");
       lantern.addColorStop(1, "rgba(0,0,0,0)");
-      ctx.fillStyle = lantern;
-      ctx.fillRect(0, 0, W, H);
+      b.fillStyle = lantern;
+      b.fillRect(0, 0, W, H);
 
-      ctx.save();
-      ctx.globalAlpha = 0.08;
-      ctx.strokeStyle = "#f0c48a";
-      ctx.lineWidth = 1;
+      b.save();
+      b.globalAlpha = 0.08;
+      b.strokeStyle = "#f0c48a";
+      b.lineWidth = 1;
       for (let y = 40; y < H; y += 28) {
-        ctx.beginPath();
-        ctx.moveTo(0, y + Math.sin(y * 0.04 + t) * 1.5);
-        ctx.lineTo(W, y);
-        ctx.stroke();
+        b.beginPath();
+        b.moveTo(0, y);
+        b.lineTo(W, y);
+        b.stroke();
       }
-      ctx.restore();
+      b.restore();
 
-      for (const m of motes) {
-        m.y -= m.s * 0.016;
-        if (m.y < -4) { m.y = H + 4; m.x = Math.random() * W; }
+      const vig = b.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.25, W / 2, H / 2, Math.max(W, H) * 0.72);
+      vig.addColorStop(0, "rgba(0,0,0,0)");
+      vig.addColorStop(1, "rgba(0,0,0,0.55)");
+      b.fillStyle = vig;
+      b.fillRect(0, 0, W, H);
+      bgCacheW = W;
+      bgCacheH = H;
+      bgCacheDpr = DPR;
+    }
+
+    function drawBackground() {
+      if (!bgCache || bgCacheW !== W || bgCacheH !== H || bgCacheDpr !== DPR) rebuildBackground();
+      ctx.drawImage(bgCache, 0, 0, W, H);
+      for (let i = 0; i < motes.length; i++) {
+        const m = motes[i];
         ctx.fillStyle = "rgba(255, 214, 150," + m.a + ")";
         ctx.beginPath();
         ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
 
-      const vig = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.25, W / 2, H / 2, Math.max(W, H) * 0.72);
-      vig.addColorStop(0, "rgba(0,0,0,0)");
-      vig.addColorStop(1, "rgba(0,0,0,0.55)");
-      ctx.fillStyle = vig;
-      ctx.fillRect(0, 0, W, H);
+    function rebuildFruitSprites() {
+      const scale = fruitScale();
+      spriteScale = scale;
+      spriteDpr = DPR;
+      for (let i = 0; i < FRUITS.length; i++) {
+        const type = FRUITS[i];
+        const r = type.r * scale;
+        const pad = Math.ceil(r * 0.45 + 10);
+        const size = Math.ceil((r + pad) * 2);
+        const c = document.createElement("canvas");
+        c.width = Math.round(size * DPR);
+        c.height = Math.round(size * DPR);
+        const g = c.getContext("2d");
+        g.setTransform(DPR, 0, 0, DPR, 0, 0);
+        g.translate(size / 2, size / 2);
+        const mainCtx = ctx;
+        ctx = g;
+        drawFruitBody(type, r);
+        ctx = mainCtx;
+        fruitSprites[type.id] = { canvas: c, size };
+      }
     }
 
     function drawSplatters() {
@@ -1297,13 +1420,21 @@
     }
 
     function drawWholeFruit(fruit) {
+      if (spriteScale !== fruitScale() || spriteDpr !== DPR) rebuildFruitSprites();
+      const sprite = fruitSprites[fruit.type.id];
       ctx.save();
       ctx.translate(fruit.x, fruit.y);
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      ctx.beginPath();
+      ctx.ellipse(2, fruit.r * 0.42, fruit.r * 0.72, fruit.r * 0.22, 0, 0, Math.PI * 2);
+      ctx.fill();
       ctx.rotate(fruit.rot);
-      ctx.shadowColor = "rgba(0,0,0,0.45)";
-      ctx.shadowBlur = 16;
-      ctx.shadowOffsetY = 8;
-      drawFruitBody(fruit.type, fruit.r);
+      if (sprite) {
+        const half = sprite.size / 2;
+        ctx.drawImage(sprite.canvas, -half, -half, sprite.size, sprite.size);
+      } else {
+        drawFruitBody(fruit.type, fruit.r);
+      }
       ctx.restore();
     }
 
@@ -1317,15 +1448,18 @@
     function drawCutScar(r, scar) {
       const glow = clamp(scar / 0.85, 0, 1);
       ctx.save();
+      ctx.strokeStyle = "rgba(255, 210, 120," + (0.22 + glow * 0.28) + ")";
+      ctx.lineWidth = 5.2;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.96, 0);
+      ctx.lineTo(r * 0.96, 0);
+      ctx.stroke();
       ctx.strokeStyle = "rgba(255, 244, 210," + (0.35 + glow * 0.55) + ")";
-      ctx.shadowColor = "rgba(255, 210, 120," + (0.35 + glow * 0.55) + ")";
-      ctx.shadowBlur = 10 + glow * 10;
       ctx.lineWidth = 2.2;
       ctx.beginPath();
       ctx.moveTo(-r * 0.96, 0);
       ctx.lineTo(r * 0.96, 0);
       ctx.stroke();
-      ctx.shadowBlur = 0;
       ctx.strokeStyle = "rgba(255,255,255," + (0.45 + glow * 0.5) + ")";
       ctx.lineWidth = 1.1;
       ctx.beginPath();
@@ -1522,45 +1656,65 @@
       ctx.translate(half.x, half.y);
       ctx.rotate(half.rot);
       ctx.rotate(half.angle);
-      ctx.shadowColor = "rgba(0,0,0,0.4)";
-      ctx.shadowBlur = 14;
-      ctx.shadowOffsetY = 7;
       if (half.type.banana) drawBananaHalf(half.type, half.r, half.side, half.scar);
       else if (half.type.cluster) drawGrapeHalf(half.type, half.r, half.side, half.scar);
       else drawRoundHalf(half.type, half.r, half.side, half.scar);
       ctx.restore();
     }
 
-    function bladeNormals(points) {
-      const normals = [];
-      for (let i = 0; i < points.length; i++) {
-        const prev = points[Math.max(0, i - 1)];
-        const next = points[Math.min(points.length - 1, i + 1)];
+    function fillBladePoly(points, alpha, widthScale) {
+      const n = points.length;
+      bladeLeft.length = n;
+      bladeRight.length = n;
+      bladeNormalsX.length = n;
+      bladeNormalsY.length = n;
+      for (let i = 0; i < n; i++) {
+        const prev = points[i > 0 ? i - 1 : 0];
+        const next = points[i < n - 1 ? i + 1 : n - 1];
         let dx = next.x - prev.x;
         let dy = next.y - prev.y;
         const len = Math.hypot(dx, dy) || 1;
-        normals.push({ x: -dy / len, y: dx / len });
+        bladeNormalsX[i] = -dy / len;
+        bladeNormalsY[i] = dx / len;
       }
-      return normals;
+      for (let i = 0; i < n; i++) {
+        const t = i / (n - 1);
+        const width = (0.7 + Math.pow(t, 0.72) * 8.4) * (0.55 + alpha * 0.45) * widthScale;
+        const px = points[i].x;
+        const py = points[i].y;
+        bladeLeft[i] = bladeLeft[i] || { x: 0, y: 0 };
+        bladeRight[i] = bladeRight[i] || { x: 0, y: 0 };
+        bladeLeft[i].x = px + bladeNormalsX[i] * width;
+        bladeLeft[i].y = py + bladeNormalsY[i] * width;
+        bladeRight[i].x = px - bladeNormalsX[i] * width;
+        bladeRight[i].y = py - bladeNormalsY[i] * width;
+      }
+      ctx.beginPath();
+      ctx.moveTo(bladeLeft[0].x, bladeLeft[0].y);
+      for (let i = 1; i < n; i++) ctx.lineTo(bladeLeft[i].x, bladeLeft[i].y);
+      for (let i = n - 1; i >= 0; i--) ctx.lineTo(bladeRight[i].x, bladeRight[i].y);
+      ctx.closePath();
+      ctx.fill();
     }
 
     function drawSparkle(x, y, scale, alpha) {
       ctx.save();
       ctx.translate(x, y);
       ctx.globalAlpha = alpha;
-      const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 16 * scale);
+      ctx.scale(scale, scale);
+      const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 16);
       glow.addColorStop(0, "rgba(255,255,255,0.95)");
       glow.addColorStop(0.35, "rgba(255, 230, 150, 0.55)");
       glow.addColorStop(1, "rgba(255, 200, 80, 0)");
       ctx.fillStyle = glow;
       ctx.beginPath();
-      ctx.arc(0, 0, 16 * scale, 0, Math.PI * 2);
+      ctx.arc(0, 0, 16, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = "#fff";
       ctx.beginPath();
       for (let i = 0; i < 8; i++) {
         const a = (i * Math.PI) / 4;
-        const rad = i % 2 === 0 ? 9 * scale : 2.4 * scale;
+        const rad = i % 2 === 0 ? 9 : 2.4;
         const px = Math.cos(a) * rad;
         const py = Math.sin(a) * rad;
         if (i === 0) ctx.moveTo(px, py);
@@ -1573,29 +1727,13 @@
 
     function drawBladeStroke(points, alpha, sparkle) {
       if (points.length < 2 || alpha <= 0.02) return;
-      const normals = bladeNormals(points);
-      const left = [];
-      const right = [];
-      for (let i = 0; i < points.length; i++) {
-        const t = i / (points.length - 1);
-        const width = (0.7 + Math.pow(t, 0.72) * 8.4) * (0.55 + alpha * 0.45);
-        left.push({ x: points[i].x + normals[i].x * width, y: points[i].y + normals[i].y * width });
-        right.push({ x: points[i].x - normals[i].x * width, y: points[i].y - normals[i].y * width });
-      }
-
       ctx.save();
       ctx.globalAlpha = alpha;
-      ctx.beginPath();
-      ctx.moveTo(left[0].x, left[0].y);
-      for (let i = 1; i < left.length; i++) ctx.lineTo(left[i].x, left[i].y);
-      for (let i = right.length - 1; i >= 0; i--) ctx.lineTo(right[i].x, right[i].y);
-      ctx.closePath();
-      ctx.shadowColor = "rgba(255, 214, 120, 0.95)";
-      ctx.shadowBlur = 18;
+      ctx.fillStyle = "rgba(255, 214, 120, 0.28)";
+      fillBladePoly(points, alpha, 1.85);
       ctx.fillStyle = "rgba(255, 236, 186, 0.55)";
-      ctx.fill();
+      fillBladePoly(points, alpha, 1);
 
-      ctx.shadowBlur = 0;
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
       for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
@@ -1632,8 +1770,6 @@
       for (const p of popups) {
         ctx.globalAlpha = clamp(p.life / 0.9, 0, 1);
         ctx.fillStyle = p.color;
-        ctx.shadowColor = "rgba(0,0,0,0.55)";
-        ctx.shadowBlur = 8;
         ctx.font = p.text.indexOf("COMBO") >= 0 || p.text === "BOMB!"
           ? "900 28px Trebuchet MS, Segoe UI, sans-serif"
           : "800 22px Trebuchet MS, Segoe UI, sans-serif";
@@ -1663,17 +1799,36 @@
           state.combo = 1;
           updateHud();
         }
-        timeVal.textContent = String(Math.max(0, Math.ceil(state.timeLeft)));
+        const seconds = Math.max(0, Math.ceil(state.timeLeft));
+        if (seconds !== lastHudSecond) {
+          lastHudSecond = seconds;
+          timeVal.textContent = String(seconds);
+        }
+      }
+
+      for (let i = 0; i < motes.length; i++) {
+        const m = motes[i];
+        m.y -= m.s * dt;
+        if (m.y < -4) { m.y = H + 4; m.x = Math.random() * W; }
       }
 
       for (let i = fruits.length - 1; i >= 0; i--) {
         const f = fruits[i];
-        if (f.sliced) { fruits.splice(i, 1); continue; }
+        if (f.sliced) {
+          fruitPool.push(f);
+          fruits[i] = fruits[fruits.length - 1];
+          fruits.pop();
+          continue;
+        }
         f.vy += g * dt;
         f.x += f.vx * dt;
         f.y += f.vy * dt;
         f.rot += f.vr * dt;
-        if (f.y - f.r > H + 40) fruits.splice(i, 1);
+        if (f.y - f.r > H + 40) {
+          fruitPool.push(f);
+          fruits[i] = fruits[fruits.length - 1];
+          fruits.pop();
+        }
       }
 
       for (let i = halves.length - 1; i >= 0; i--) {
@@ -1684,7 +1839,11 @@
         h.rot += h.vr * dt;
         h.life -= dt;
         h.scar = Math.max(0, h.scar - dt);
-        if (h.life <= 0 || h.y - h.r > H + 50) halves.splice(i, 1);
+        if (h.life <= 0 || h.y - h.r > H + 50) {
+          halfPool.push(h);
+          halves[i] = halves[halves.length - 1];
+          halves.pop();
+        }
       }
 
       for (let i = particles.length - 1; i >= 0; i--) {
@@ -1693,7 +1852,11 @@
         p.x += p.vx * dt;
         p.y += p.vy * dt;
         p.life -= dt;
-        if (p.life <= 0) particles.splice(i, 1);
+        if (p.life <= 0) {
+          particlePool.push(p);
+          particles[i] = particles[particles.length - 1];
+          particles.pop();
+        }
       }
 
       for (let i = sparks.length - 1; i >= 0; i--) {
@@ -1701,19 +1864,31 @@
         s.x += s.vx * dt;
         s.y += s.vy * dt;
         s.life -= dt;
-        if (s.life <= 0) sparks.splice(i, 1);
+        if (s.life <= 0) {
+          sparkPool.push(s);
+          sparks[i] = sparks[sparks.length - 1];
+          sparks.pop();
+        }
       }
 
       for (let i = splatters.length - 1; i >= 0; i--) {
         splatters[i].life -= dt;
-        if (splatters[i].life <= 0) splatters.splice(i, 1);
+        if (splatters[i].life <= 0) {
+          splatterPool.push(splatters[i]);
+          splatters[i] = splatters[splatters.length - 1];
+          splatters.pop();
+        }
       }
 
       for (let i = popups.length - 1; i >= 0; i--) {
         const p = popups[i];
         p.y += p.vy * dt;
         p.life -= dt;
-        if (p.life <= 0) popups.splice(i, 1);
+        if (p.life <= 0) {
+          popupPool.push(p);
+          popups[i] = popups[popups.length - 1];
+          popups.pop();
+        }
       }
 
       for (let i = sliceMarks.length - 1; i >= 0; i--) {
@@ -1727,12 +1902,13 @@
 
     function render(t) {
       ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = "#0c0705";
+      ctx.fillRect(0, 0, W, H);
       ctx.save();
       if (state.shake > 0) {
         ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
       }
-      drawBackground(t);
+      drawBackground();
       drawSplatters();
 
       for (const f of fruits) {
@@ -1750,9 +1926,9 @@
       }
       ctx.globalAlpha = 1;
 
+      ctx.fillStyle = "#fff4cc";
       for (const s of sparks) {
         ctx.globalAlpha = clamp(s.life / 0.28, 0, 1);
-        ctx.fillStyle = "#fff4cc";
         ctx.beginPath();
         ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
         ctx.fill();
@@ -1776,6 +1952,15 @@
       update(dt, t);
       render(t);
       requestAnimationFrame(loop);
+    }
+
+    function startLoop() {
+      if (loopStarted) return;
+      loopStarted = true;
+      requestAnimationFrame((ts) => {
+        loop(ts);
+        requestAnimationFrame(() => sendGameReadyOnce());
+      });
     }
 
     muteBtn.addEventListener("click", (e) => {
@@ -1811,6 +1996,9 @@
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
     window.addEventListener("resize", resize);
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted && state.mode !== "playing") showStartScreen();
+    });
 
     window.FruitSlice = {
       getState: () => ({
@@ -1827,7 +2015,10 @@
         bombCount: fruits.filter((f) => f.type.bomb).length,
         halfCount: halves.length,
         sliceMarkCount: sliceMarks.length,
-        trailCount: trail.length
+        trailCount: trail.length,
+        particleCount: particles.length,
+        sparkCount: sparks.length,
+        splatterCount: splatters.length
       }),
       halves: () => halves.map((h) => ({ x: h.x, y: h.y, r: h.r, id: h.type.id, side: h.side, angle: h.angle })),
       start: startGame,
@@ -1835,39 +2026,45 @@
       fruits: () => fruits.map((f) => ({ x: f.x, y: f.y, r: f.r, bomb: !!f.type.bomb, id: f.type.id }))
     };
 
+    function revealStartScreen() {
+      showStartScreen();
+      setDifficulty(state.difficulty, false);
+      updateMuteButton();
+      resize();
+      document.body.classList.remove("boot-pending");
+      if (!bootFinished) {
+        bootFinished = true;
+        startLoop();
+      }
+    }
+
     async function bootGame() {
+      revealStartScreen();
       await initializeBridge();
       reportLoadingProgress(0);
       readPlatformLanguage();
       bindBridgeLifecycle();
+      sendGameReadyOnce();
       reportLoadingProgress(35);
       await loadSavedProgress();
       reportLoadingProgress(80);
-      setDifficulty(state.difficulty, false);
-      updateMuteButton();
-      updateHud();
-      resize();
-      document.body.classList.remove("boot-pending");
+      if (state.mode === "menu") {
+        setDifficulty(state.difficulty, false);
+        updateMuteButton();
+        updateHud();
+      }
       reportLoadingProgress(100);
-      bootFinished = true;
-      requestAnimationFrame((ts) => {
-        loop(ts);
-        requestAnimationFrame(() => sendGameReadyOnce());
-      });
     }
 
+    revealStartScreen();
     bootGame().catch(() => {
-      document.body.classList.remove("boot-pending");
-      setDifficulty(state.difficulty, false);
-      updateMuteButton();
-      updateHud();
-      resize();
-      if (!bootFinished) {
-        bootFinished = true;
-        requestAnimationFrame((ts) => {
-          loop(ts);
-          requestAnimationFrame(() => sendGameReadyOnce());
-        });
+      if (state.mode !== "playing" && state.mode !== "over") revealStartScreen();
+      else {
+        document.body.classList.remove("boot-pending");
+        if (!bootFinished) {
+          bootFinished = true;
+          startLoop();
+        }
       }
     });
   })();
